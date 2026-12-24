@@ -9,7 +9,7 @@ import { newsFetch as yahooNewsFetch } from './site/yahoo.js';
 import { newsFetch as nikkeiNewsFetch } from './site/nikkei.js';
 import { newsFetch as asahiNewsFetch } from './site/asahi.js';
 
-const { ENV, XDG_SESSION_DESKTOP: DESKTOP, BACKET: Bucket } = process.env;
+const { ENV, XDG_SESSION_DESKTOP: DESKTOP, BUCKET: Bucket } = process.env;
 
 if (!process.env.AWS_REGION) process.env.AWS_REGION = 'ap-northeast-1';
 
