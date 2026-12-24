@@ -1,5 +1,7 @@
 import { describe, expect, jest, beforeEach, afterEach } from '@jest/globals';
 
+import zlib from 'zlib';
+
 process.env.ENV = 'test';
 
 // Mock external dependencies before importing the app
@@ -10,21 +12,16 @@ const mockAiCalc = jest.fn();
 const mockParseFromString = jest.fn();
 
 // Mock AWS SDK
-jest.unstable_mockModule('@aws-sdk/client-dynamodb', () => ({
-  DynamoDBClient: jest.fn(() => ({ send: mockSend })),
-  CreateTableCommand: jest.fn(),
-  waitUntilTableExists: jest.fn(() => Promise.resolve({ state: 'SUCCESS' })),
+jest.unstable_mockModule('@aws-sdk/client-s3', () => ({
+  S3Client: jest.fn(() => ({ send: mockSend })),
+  GetObjectCommand: jest.fn(),
+  PutObjectCommand: jest.fn(),
 }));
 
-jest.unstable_mockModule('@aws-sdk/lib-dynamodb', () => ({
-  DynamoDBDocumentClient: jest.fn(() => ({ send: mockSend })),
-  PutCommand: jest.fn(),
-  GetCommand: jest.fn(),
-}));
-
-jest.unstable_mockModule('@aws-sdk/util-dynamodb', () => ({
-  marshall: jest.fn(obj => obj),
-}));
+const s3Body = history => ({
+  Body: { transformToByteArray: async () => zlib.gzipSync(JSON.stringify(history)) },
+});
+const noSuchKey = () => Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
 
 // Mock RSS Parser
 jest.unstable_mockModule('rss-parser', () => ({
@@ -148,15 +145,8 @@ describe('News-Top Application Tests', () => {
   describe('News Fetching Methods', () => {
     beforeEach(() => {
       // Setup common mocks for news fetching
-      mockSend.mockImplementation(command => {
-        if (command.constructor.name === 'GetCommand') {
-          return Promise.resolve({ Item: null });
-        }
-        if (command.constructor.name === 'PutCommand') {
-          return Promise.resolve({});
-        }
-        return Promise.resolve({});
-      });
+      mockSend.mockReset();
+      mockSend.mockRejectedValueOnce(noSuchKey()).mockResolvedValue({});
 
       mockAiCalc.mockResolvedValue({
         newsworthiness: 4.0,
@@ -274,150 +264,49 @@ describe('News-Top Application Tests', () => {
     });
   });
 
-  describe('DynamoDB Operations', () => {
+  describe('S3 Operations', () => {
     describe('filterItem(Title, media)', () => {
-      it('should return empty array if item already exists', async () => {
-        mockSend.mockResolvedValue({
-          Item: { Title: 'Existing News' },
-        });
+      it('should return empty array if title already exists in history', async () => {
+        mockSend.mockResolvedValue(s3Body([
+          { Title: 'Existing News', timestamp: '2999-01-01 00:00:00+09:00' },
+        ]));
 
         const result = await app.filterItem('Existing News', 'test');
         expect(result).toEqual([]);
+        expect(mockSend).toHaveBeenCalledTimes(1);
       });
 
-      it('should create new item and return details for new news', async () => {
-        let callCount = 0;
-        mockSend.mockImplementation(() => {
-          callCount++;
-          if (callCount === 1) {
-            // First GetCommand - no existing item
-            return Promise.resolve({ Item: null });
-          }
-          // Subsequent calls (PutCommand, GetCommand for history)
-          return Promise.resolve({ Item: null });
-        });
-
-        mockAiCalc.mockResolvedValue({
-          newsworthiness: 4.5,
-          impact: 4.0,
-          credibility: 4.2,
-          importance: 4.0,
-          urgency: 3.5,
-          novelty: 4.0,
-          bias: 1.0,
-          personal: 0.5,
-          score: 8.0,
-        });
+      it('should start with empty history on NoSuchKey and save to S3', async () => {
+        mockSend.mockRejectedValueOnce(noSuchKey()).mockResolvedValue({});
+        mockAiCalc.mockResolvedValue({ newsworthiness: 4.5, score: 8.0 });
 
         const result = await app.filterItem('New Important News', 'test');
-        expect(Array.isArray(result)).toBe(true);
-        expect(result.length).toBeGreaterThan(0);
+        expect(result).toHaveLength(2);
+        expect(result[1]).toBe('New Important News');
+        expect(mockSend).toHaveBeenCalledTimes(2);
       });
 
-      it('should handle table creation on first error', async () => {
-        let callCount = 0;
-        mockSend.mockImplementation(() => {
-          callCount++;
-          if (callCount === 1) {
-            // First call fails
-            return Promise.reject(new Error('ResourceNotFoundException'));
-          }
-          // After table creation
-          return Promise.resolve({ Item: null });
-        });
-
-        const { waitUntilTableExists } = await import('@aws-sdk/client-dynamodb');
-        waitUntilTableExists.mockResolvedValue({ state: 'SUCCESS' });
-
-        mockAiCalc.mockResolvedValue({
-          score: 5.0,
-          newsworthiness: 3.0,
-          impact: 3.0,
-        });
-
-        const result = await app.filterItem('Test News', 'test');
-        expect(Array.isArray(result)).toBe(true);
+      it('should rethrow unexpected S3 errors', async () => {
+        mockSend.mockRejectedValue(new Error('AccessDenied'));
+        await expect(app.filterItem('Test News', 'test')).rejects.toThrow('AccessDenied');
       });
 
       it('should filter out low-score news', async () => {
-        mockSend.mockResolvedValue({ Item: null });
-
-        mockAiCalc.mockResolvedValue({
-          newsworthiness: 2.0,
-          impact: 1.5,
-          score: 2.0,
-        });
+        mockSend.mockRejectedValueOnce(noSuchKey()).mockResolvedValue({});
+        mockAiCalc.mockResolvedValue({ newsworthiness: 2.0, score: 2.0 });
 
         const result = await app.filterItem('Low Score News', 'test');
-        expect(Array.isArray(result)).toBe(true);
-        // Should return detail but not title (headline = false)
-        expect(result.length).toBeLessThanOrEqual(1);
+        expect(result).toHaveLength(1);
       });
 
       it('should detect and filter duplicate news', async () => {
-        const existingHistory = [
-          {
-            Title: '東京で大雨警報が発令',
-            headline: true,
-            timestamp: '2026-02-07 15:00:00+09:00',
-          },
-        ];
-
-        let callCount = 0;
-        mockSend.mockImplementation(() => {
-          callCount++;
-          if (callCount === 1) {
-            // GetCommand for Title - not found
-            return Promise.resolve({ Item: null });
-          }
-          if (callCount === 3) {
-            // GetCommand for history
-            return Promise.resolve({
-              Item: { history: existingHistory },
-            });
-          }
-          return Promise.resolve({});
-        });
-
-        mockAiCalc.mockResolvedValue({
-          score: 8.0,
-          newsworthiness: 4.5,
-          impact: 4.0,
-        });
+        mockSend.mockResolvedValueOnce(s3Body([
+          { Title: '東京で大雨警報が発令', newsworthiness: 4.5, timestamp: '2999-01-01 00:00:00+09:00' },
+        ])).mockResolvedValue({});
 
         const result = await app.filterItem('東京で大雨警報', 'test');
-        expect(Array.isArray(result)).toBe(true);
-      });
-    });
-
-    describe('createTable()', () => {
-      it('should create DynamoDB table successfully', async () => {
-        const { waitUntilTableExists } = await import('@aws-sdk/client-dynamodb');
-        waitUntilTableExists.mockResolvedValue({ state: 'SUCCESS' });
-
-        mockSend.mockResolvedValue({});
-
-        const result = await app.createTable();
-        expect(result).toBeDefined();
-        expect(mockSend).toHaveBeenCalled();
-      });
-
-      it('should retry table creation on failure', async () => {
-        const { waitUntilTableExists } = await import('@aws-sdk/client-dynamodb');
-
-        let retryCount = 0;
-        waitUntilTableExists.mockImplementation(() => {
-          retryCount++;
-          if (retryCount === 1) {
-            return Promise.reject(new Error('Timeout'));
-          }
-          return Promise.resolve({ state: 'SUCCESS' });
-        });
-
-        mockSend.mockResolvedValue({});
-
-        const result = await app.createTable();
-        expect(result).toBeDefined();
+        expect(result).toHaveLength(1);
+        expect(mockAiCalc).not.toHaveBeenCalled();
       });
     });
   });
@@ -431,18 +320,7 @@ describe('News-Top Application Tests', () => {
         ],
       });
 
-      // Mock DynamoDB - item doesn't exist
-      let getCallCount = 0;
-      mockSend.mockImplementation(command => {
-        if (command.constructor.name === 'GetCommand') {
-          getCallCount++;
-          if (getCallCount === 1) {
-            return Promise.resolve({ Item: null }); // Title not found
-          }
-          return Promise.resolve({ Item: { history: [] } }); // Empty history
-        }
-        return Promise.resolve({});
-      });
+      mockSend.mockResolvedValueOnce(s3Body([])).mockResolvedValue({});
 
       // Mock AI scoring
       mockAiCalc.mockResolvedValue({

@@ -1,8 +1,6 @@
 import zlib from 'zlib';
 import dayjs from 'dayjs';
-import { DynamoDBClient, CreateTableCommand, waitUntilTableExists } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
-import { marshall } from '@aws-sdk/util-dynamodb';
+import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { logger } from '@jobscale/create-logger';
 import { formatTimestamp } from '@jobscale/timestamp';
 import { aiCalc } from './llm.js';
@@ -11,10 +9,11 @@ import { newsFetch as yahooNewsFetch } from './site/yahoo.js';
 import { newsFetch as nikkeiNewsFetch } from './site/nikkei.js';
 import { newsFetch as asahiNewsFetch } from './site/asahi.js';
 
-const { ENV, XDG_SESSION_DESKTOP: DESKTOP } = process.env;
+const { ENV, XDG_SESSION_DESKTOP: DESKTOP, BACKET: Bucket } = process.env;
 
 if (!process.env.AWS_REGION) process.env.AWS_REGION = 'ap-northeast-1';
-const TableName = 'News';
+
+const Key = 'history';
 const defaultEndpoint = DESKTOP === 'cinnamon' ? 'http://lo-stack.x.jsx.jp:4566' : 'https://lo-stack.x.jsx.jp';
 const [endpoint] = [
   undefined,
@@ -25,16 +24,16 @@ const [endpoint] = [
 const config = {
   // logger,
   endpoint,
+  forcePathStyle: true,
   credentials: {
     accessKeyId: 'test',
     secretAccessKey: 'test',
   },
 };
-const ddb = new DynamoDBClient({
+const s3 = new S3Client({
   maxAttempts: 10,
   ...ENV === 'test' ? config : {},
 });
-const ddbDoc = new DynamoDBDocumentClient(ddb);
 
 export class App {
   rss() {
@@ -97,64 +96,21 @@ export class App {
     });
   }
 
-  async createTable() {
-    const util = [{ client: ddb, maxWaitTime: 60 }, { TableName }];
-    await ddb.send(new CreateTableCommand({
-      TableName,
-      BillingMode: 'PAY_PER_REQUEST',
-      AttributeDefinitions: [{
-        AttributeName: 'Title', AttributeType: 'S',
-      }],
-      KeySchema: [{
-        AttributeName: 'Title', KeyType: 'HASH',
-      }],
-    }));
-    const result = await waitUntilTableExists(...util).catch(ea => logger.warn(ea.message));
-    if (!result) {
-      await new Promise(resolve => { setTimeout(resolve, 1000); });
-      return this.createTable();
-    }
-    logger.info('Table created successfully');
-    return result;
-  }
-
-  async filterItem(Title, media, opts = { attempts: 1 }) {
-    const { Item } = await ddbDoc.send(new GetCommand({
-      TableName,
-      Key: { Title },
-    }))
-    .catch(async e => {
-      logger.warn(e.message, 'Try CreateTable');
-      await this.createTable();
-      if (opts.attempts) {
-        opts.attempts--;
-        return this.filterItem(Title, media, opts);
-      }
-      throw e;
-    });
-    if (Item) return [];
-    const timestamp = formatTimestamp();
-    await ddbDoc.send(new PutCommand({
-      TableName,
-      Item: { Title, timestamp },
-    }));
-
-    const Key = { Title: 'history' };
+  async filterItem(Title, media) {
     const getHistory = async () => {
-      const { Item: historyItem = {} } = await ddbDoc.send(new GetCommand({
-        TableName, Key,
-      }));
-      const { history = [] } = historyItem;
-      if (Array.isArray(history)) return history;
-      return JSON.parse(zlib.gunzipSync(Buffer.from(history, 'base64')).toString());
+      const { Body } = await s3.send(new GetObjectCommand({ Bucket, Key }));
+      const body = Buffer.from(await Body.transformToByteArray());
+      return JSON.parse(zlib.gunzipSync(body).toString());
     };
+    const timestamp = formatTimestamp();
     const LIMIT = formatTimestamp({ ts: dayjs().subtract(90, 'day') });
     const history = (await getHistory()
     .catch(e => {
-      logger.warn(e.message);
+      if (e.name !== 'NoSuchKey') throw e;
       return [];
     }))
     .filter(v => v.timestamp >= LIMIT);
+    if (history.some(v => v.Title === Title)) return [];
     const ai = { headline: true };
     const titles = history.filter(v => v.newsworthiness).map(v => v.Title);
     ai.duplicate = this.hasDuplicate(Title, titles, 0.6);
@@ -172,17 +128,12 @@ export class App {
       headline: undefined,
       media,
     }, null, 2);
-    const cache = {};
-    const compress = () => {
-      cache.compressed = zlib.gzipSync(JSON.stringify(history)).toString('base64');
-      return cache.compressed;
-    };
-    const ITEM_LIMIT = 400 * 1024;
-    while (Buffer.byteLength(JSON.stringify(marshall({
-      ...Key, history: compress(),
-    })), 'utf8') >= ITEM_LIMIT) { history.shift(); }
-    await ddbDoc.send(new PutCommand({
-      TableName, Item: { ...Key, history: cache.compressed },
+    await s3.send(new PutObjectCommand({
+      Bucket,
+      Key,
+      Body: zlib.gzipSync(JSON.stringify(history)),
+      ContentType: 'application/json',
+      ContentEncoding: 'gzip',
     }));
 
     if (!ai.headline) return [detail];
