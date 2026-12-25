@@ -51,6 +51,7 @@ describe('News-Top Application Tests', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockSend.mockReset();
+    app.history = undefined;
     mockParse.mockReset();
     mockFetch.mockReset();
     mockAiCalc.mockReset();
@@ -283,6 +284,30 @@ describe('News-Top Application Tests', () => {
         const result = await app.filterItem('New Important News', 'test');
         expect(result).toHaveLength(2);
         expect(result[1]).toBe('New Important News');
+        expect(mockSend).toHaveBeenCalledTimes(2);
+      });
+
+      it('should read S3 only once across calls and detect repeats from memory', async () => {
+        mockSend.mockRejectedValueOnce(noSuchKey()).mockResolvedValue({});
+        mockAiCalc.mockResolvedValue({ newsworthiness: 4.5, score: 8.0 });
+
+        await app.filterItem('First Unique News', 'test');
+        const again = await app.filterItem('First Unique News', 'test');
+        expect(again).toEqual([]);
+        // 1 GetObject + 1 PutObject, nothing for the repeat
+        expect(mockSend).toHaveBeenCalledTimes(2);
+      });
+
+      it('should reload from S3 on refreshHistory', async () => {
+        mockSend.mockResolvedValueOnce(s3Body([
+          { Title: 'Remote News', timestamp: '2999-01-01 00:00:00+09:00' },
+        ])).mockResolvedValue({});
+        await app.refreshHistory();
+        expect(await app.filterItem('Remote News', 'test')).toEqual([]);
+
+        mockSend.mockResolvedValueOnce(s3Body([]));
+        await app.refreshHistory();
+        expect(app.history).toEqual([]);
         expect(mockSend).toHaveBeenCalledTimes(2);
       });
 

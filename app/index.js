@@ -96,20 +96,32 @@ export class App {
     });
   }
 
-  async filterItem(Title, media) {
-    const getHistory = async () => {
-      const { Body } = await s3.send(new GetObjectCommand({ Bucket, Key }));
-      const body = Buffer.from(await Body.transformToByteArray());
-      return JSON.parse(zlib.gunzipSync(body).toString());
-    };
-    const timestamp = formatTimestamp();
-    const LIMIT = formatTimestamp({ ts: dayjs().subtract(90, 'day') });
-    const history = (await getHistory()
+  refreshHistory() {
+    this.history = undefined;
+    return this.loadHistory();
+  }
+
+  async loadHistory() {
+    if (this.history) return this.history;
+    const { Body } = await s3.send(new GetObjectCommand({ Bucket, Key }))
     .catch(e => {
       if (e.name !== 'NoSuchKey') throw e;
-      return [];
-    }))
-    .filter(v => v.timestamp >= LIMIT);
+      return {};
+    });
+    if (!Body) {
+      this.history = [];
+      return this.history;
+    }
+    const body = Buffer.from(await Body.transformToByteArray());
+    this.history = JSON.parse(zlib.gunzipSync(body).toString());
+    return this.history;
+  }
+
+  async filterItem(Title, media) {
+    const timestamp = formatTimestamp();
+    const LIMIT = formatTimestamp({ ts: dayjs().subtract(90, 'day') });
+    const history = (await this.loadHistory()).filter(v => v.timestamp >= LIMIT);
+    this.history = history;
     if (history.some(v => v.Title === Title)) return [];
     const ai = { headline: true };
     const titles = history.filter(v => v.newsworthiness).map(v => v.Title);
@@ -134,7 +146,11 @@ export class App {
       Body: zlib.gzipSync(JSON.stringify(history)),
       ContentType: 'application/json',
       ContentEncoding: 'gzip',
-    }));
+    }))
+    .catch(e => {
+      this.history = undefined;
+      throw e;
+    });
 
     if (!ai.headline) return [detail];
     return [detail, Title];

@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'url';
 import dayjs from 'dayjs';
 import { logger } from '@jobscale/create-logger';
 import { app as news } from './app/index.js';
@@ -40,6 +41,7 @@ export class App {
 
   async news() {
     if (dayjs().minute() >= 58) return;
+    await news.refreshHistory();
     const rows = [];
     rows.push(...await news.rss().catch(e => { logger.error(e); return []; }));
     if (!rows.length) rows.push(...await news.asahi().catch(e => { logger.error(e); return []; }));
@@ -56,5 +58,9 @@ export class App {
 }
 
 export const app = new App();
-export const pending = app.start()
+export const start = () => app.start()
 .catch(e => logger.error(e));
+
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  start();
+}
