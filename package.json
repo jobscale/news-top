@@ -1,7 +1,7 @@
 {
   "private": true,
   "name": "news-top",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "news",
   "keywords": [
     "news"
@@ -11,7 +11,7 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js",
+    "start": "ENV=${ENV:-dev} BUCKET=${BUCKET:-stg-news-916921211348} node index.js",
     "test:vv": "TZ=Etc/GMT bash vv",
     "lint": "eslint",
     "posttest": "npm run lint",
